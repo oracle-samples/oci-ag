@@ -13,10 +13,10 @@ from dfa.adw.connection import AdwConnection
 from dfa.adw.query_builders.base_query_builder import StreamOffsetTrackerQueryBuilder
 
 
-def _b64decode_padded(value):
+def _b64decode_padded(value, *, validate=False):
     if isinstance(value, str):
         value = value.encode()
-    return base64.b64decode(value + b"=" * (-len(value) % 4))
+    return base64.b64decode(value + b"=" * (-len(value) % 4), validate=validate)
 
 
 class BaseStream:
@@ -367,11 +367,38 @@ class DataEnablementStream(BaseStream):
 
     @classmethod
     def decode_connector_hub_source_stream_messages(cls, messages):
-        for encoded_message in messages:
-            decoded_value = _b64decode_padded(_b64decode_padded(encoded_message["value"]).decode()).decode()
-            encoded_message["value"] = json.loads(decoded_value)
-            if "data" in encoded_message["value"]:
-                encoded_message["value"]["data"] = json.loads(encoded_message["value"]["data"])
+        """Accept event JSON wrapped in one or two Base64 layers."""
+        for index, encoded_message in enumerate(messages):
+            try:
+                decoded_value = encoded_message["value"]
+            except (KeyError, TypeError) as exc:
+                raise ValueError(f"Connector Hub message {index}: missing encoded value") from exc
+
+            for layer in (1, 2):
+                try:
+                    decoded_value = _b64decode_padded(decoded_value, validate=True).decode("utf-8")
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(
+                        f"Connector Hub message {index}: invalid Base64 or UTF-8 at layer {layer}"
+                    ) from exc
+                try:
+                    event = json.loads(decoded_value)
+                except json.JSONDecodeError as exc:
+                    if layer == 2:
+                        raise ValueError(f"Connector Hub message {index}: invalid JSON after layer {layer}") from exc
+                    continue
+                break
+
+            if not isinstance(event, dict):
+                raise ValueError(f"Connector Hub message {index}: expected a JSON object after layer {layer}")
+            if isinstance(event.get("data"), str):
+                try:
+                    event["data"] = json.loads(event["data"])
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Connector Hub message {index}: invalid JSON in data after layer {layer}"
+                    ) from exc
+            encoded_message["value"] = event
 
         return messages
 
